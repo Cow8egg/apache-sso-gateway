@@ -1,0 +1,13 @@
+{
+  "apps": [
+    {
+      "name": "reports",
+      "provider": "google",
+      "upstream": "reports",
+      "path": "/reports/",
+      "require": {
+        "domain": "studio.example"
+      }
+    }
+  ]
+}

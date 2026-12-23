@@ -1,300 +1,288 @@
-// Command gateway validates a closed service catalog and operates a disposable Apache lab.
+// Command gateway puts legacy web apps behind Google Workspace or Microsoft
+// Entra sign-in. It validates a service catalog, renders and reloads Apache with
+// mod_auth_openidc, maps verified identities to local accounts and proxies requests.
 package main
 
 import (
-	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
-	"os/signal"
-	"slices"
+	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
-const dir = "/tmp/sso/"
-const usage = `gateway lab                  serve the synthetic Google and Entra lab
-gateway preview < team.csv   syntax-check and print the Apache route diff inside the lab
-gateway apply < team.csv     check, atomically install and request a graceful reload
-gateway link | unlink        change the explicit synthetic account mapping
-gateway google | entra       serve one live profile with operator-mounted settings
-gateway check-providers      syntax-check both profiles offline
-gateway iap                  run the separate IAP assertion boundary (see docs/providers.md)
-Catalog rows: reports,google or orders,entra. Use the complete desired set. Exit 0 on success, 1 on error.`
+const (
+	dir       = "/tmp/sso/"
+	configDir = "/etc/gateway/"
+	secretDir = "/run/policy/"
+	stateDir  = "/var/lib/gateway/"
+)
+
+const usage = `Run
+  gateway serve                  serve the policy and catalog in /etc/gateway
+  gateway lab                    serve a local lab with synthetic Google and Entra sign-in
+  gateway iap                    serve one upstream behind Google IAP assertions
+
+Change routes, catalog on standard input
+  gateway check                  validate /etc/gateway offline, including apache2 -t
+  gateway preview < catalog.json print the Apache diff, change nothing
+  gateway apply < catalog.json   check, switch atomically, reload, confirm or roll back
+  gateway rollback               re-apply the previous catalog
+  gateway status                 print the live generation and catalog
+
+Change accounts (every change needs --by and --reason)
+  gateway accounts list | log | verify | pending
+  gateway accounts link --app NAME (--ref REF | --subject ID) --account USER [--replace USER] [--share]
+  gateway accounts unlink --app NAME (--ref REF | --subject ID) --account USER
+  gateway accounts revert --change N
+
+Exit 0 on success, 1 on error. See docs/operations.md.`
 
 func main() {
-	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "help") {
+	args := os.Args[1:]
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "help") {
 		fmt.Println(usage)
 		return
 	}
-	if len(os.Args) != 2 {
+	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(1)
 	}
-	if err := run(os.Args[1]); err != nil {
+	if err := run(args, os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(cmd string) error {
-	if cmd == "lab" || cmd == "preview" || cmd == "apply" {
-		if err := ports(os.Getenv("LAB_PORT")); err != nil {
-			return err
-		}
+func run(args []string, in io.Reader, out io.Writer) error {
+	if args[0] == "accounts" {
+		return accounts(args[1:], out)
 	}
-
-	switch cmd {
-	case "google", "entra", "check-providers":
-		return live(cmd)
+	if len(args) != 1 {
+		return errors.New(usage)
+	}
+	switch args[0] {
+	case "serve":
+		return serve()
+	case "check":
+		return check(out)
 	case "lab":
 		return lab()
 	case "iap":
 		return iapServer()
-	case "link":
-		return os.WriteFile(dir+"mapped", nil, 0600)
-	case "unlink":
-		return os.Remove(dir + "mapped")
-	case "apply", "preview":
-		rows, err := catalog(os.Stdin)
+	case "status":
+		p, err := runtimePolicy()
 		if err != nil {
 			return err
 		}
-		return install(rows, cmd == "apply", false)
-	default:
-		return errors.New(usage)
-	}
-}
-
-// Each approved app has one minimum policy. No free-form paths or hostnames.
-func catalog(r io.Reader) ([]string, error) {
-	b, err := io.ReadAll(io.LimitReader(r, 257))
-	if err != nil || len(b) > 256 {
-		return nil, errors.New("catalog read failed or exceeds 256 bytes")
-	}
-	rows := strings.Split(strings.TrimSuffix(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n"), "\n")
-	slices.Sort(rows)
-	for i, row := range rows {
-		if row != "reports,google" && row != "orders,entra" || i > 0 && row == rows[i-1] {
-			return nil, errors.New("catalog rejected: use each approved app and provider pair at most once")
-		}
-	}
-	return rows, nil
-}
-
-type provider struct{ name, port, claim, required string }
-
-var providers = []provider{{"google", "18080", "sub", "hd:studio.example"}, {"entra", "18081", "oid", "tid:tenant-a"}}
-
-func ports(raw string) error {
-	if raw == "" {
-		return nil
-	}
-	n, err := strconv.Atoi(raw)
-	if err != nil || n < 1024 || n > 65534 || strconv.Itoa(n) != raw {
-		return errors.New("LAB_PORT must be 1024 through 65534")
-	}
-	providers[0].port = raw
-	providers[1].port = strconv.Itoa(n + 1)
-	return nil
-}
-func (p provider) base() string { return "http://127.0.0.1:" + p.port }
-
-func routes(rows []string, policy *profile) string {
-	var b strings.Builder
-	for _, p := range providers {
-		if policy != nil && policy.provider != p.name {
-			continue
-		}
-		fmt.Fprintf(&b, "<VirtualHost *:%s>\n", p.port)
-		if policy != nil {
-			b.WriteString(policy.settings())
-		} else {
-			fmt.Fprintf(&b, `ServerName 127.0.0.1:%[1]s
-OIDCProviderIssuer %[2]s
-OIDCProviderAuthorizationEndpoint %[2]s/id/authorize
-OIDCProviderTokenEndpoint %[2]s/id/token
-OIDCProviderJwksUri %[2]s/id/keys
-OIDCClientID desk
-Include /tmp/sso/%[3]s.secret
-OIDCRedirectURI %[2]s/callback
-OIDCRedirectURLsAllowed ^http://127[.]0[.]0[.]1:%[1]s/(reports/|orders/|signed-out)$
-OIDCDefaultLoggedOutURL %[2]s/signed-out
-OIDCSessionInactivityTimeout 10
-OIDCCookie session_%[3]s
-ProxyPass /id/ unix:/tmp/sso/%[3]s.id|http://%[3]s-id.internal/
-<Location /id/>
- Require all granted
-</Location>
-<Location /signed-out>
- ForceType text/plain
- Require all granted
-</Location>
-`, p.port, p.base(), p.name)
-		}
-		fmt.Fprintf(&b, `OIDCPKCEMethod S256
-OIDCRemoteUserClaim %s
-OIDCPassClaimsAs none
-OIDCPassAccessToken Off
-OIDCUnAutzAction 403
-RequestHeader unset X-Gateway-Subject early
-<Location /callback>
- AuthType openid-connect
- Require valid-user
-</Location>
-`, p.claim)
-		for _, row := range rows {
-			app, id, _ := strings.Cut(row, ",")
-			if id != p.name {
-				continue
-			}
-			require := "Require claim " + p.required
-			if policy != nil {
-				require = "Require claim " + policy.claim()
-			}
-			fmt.Fprintf(&b, `<Location /%[1]s/>
- AuthType openid-connect
- %[2]s
- AuthzSendForbiddenOnFailure On
- RequestHeader set X-Gateway-Subject "expr=%%{REMOTE_USER}"
- RequestHeader unset Cookie
- RequestHeader unset Authorization
- ProxyPass unix:%[3]s%[1]s.sock|http://%[1]s.internal/
-</Location>
-`, app, require, dir)
-		}
-		b.WriteString("</VirtualHost>\n")
-	}
-	return b.String()
-}
-
-const baseConfig = `ServerRoot /etc/apache2
-Include mods-enabled/*.load
-Include mods-enabled/reqtimeout.conf
-ServerName 127.0.0.1
-UseCanonicalName On
-ServerTokens Prod
-ServerSignature Off
-Timeout 8
-PidFile /tmp/sso/httpd.pid
-DefaultRuntimeDir /tmp/sso
-TypesConfig /etc/mime.types
-ErrorLog /dev/null
-LogLevel warn
-StartServers 2
-ServerLimit 3
-ThreadsPerChild 16
-MinSpareThreads 8
-MaxSpareThreads 32
-MaxRequestWorkers 48
-OIDCCacheShmMax 512
-User www-data
-Group www-data
-Listen 18080
-Listen 18081
-DocumentRoot /tmp/sso/public
-<Directory />
- Require all denied
-</Directory>
-Header always set Cache-Control "no-store"
-Header always set Referrer-Policy "no-referrer"
-Header always set X-Content-Type-Options "nosniff"
-`
-
-func install(rows []string, apply, initial bool) error {
-	lock, err := os.OpenFile(dir+"lock", os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return errors.New("another update in progress")
-	}
-	live := dir + "live.conf"
-	next := dir + "next.conf"
-	old, err := os.ReadFile(live)
-	if !initial && err != nil {
-		return err
-	}
-	if !initial && !strings.Contains(string(old), "Include /tmp/sso/google.secret") {
-		return errors.New("updates require a running lab")
-	}
-	config := strings.NewReplacer("18080", providers[0].port, "18081", providers[1].port).Replace(baseConfig) + routes(rows, nil)
-	if err = os.WriteFile(next, []byte(config), 0600); err != nil {
-		return err
-	}
-	defer os.Remove(next)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	check := exec.CommandContext(ctx, "apache2", "-t", "-f", next)
-	if err = check.Run(); err != nil {
-		return errors.New("apache2 -t failed, active configuration retained")
-	}
-	if initial {
-		return os.Rename(next, live)
-	}
-	diff := exec.CommandContext(ctx, "diff", "-U0", live, next)
-	diff.Stdout = os.Stdout
-	if err = diff.Run(); err != nil && (diff.ProcessState == nil || diff.ProcessState.ExitCode() != 1) {
-		return errors.New("preview failed")
-	}
-	if !apply || string(old) == config {
-		return nil
-	}
-	pid, err := os.ReadFile(dir + "httpd.pid")
-	if err != nil {
-		return err
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(pid)))
-	if err != nil || n < 2 {
-		return errors.New("invalid Apache process")
-	}
-	if err = os.Rename(next, live); err != nil {
-		return err
-	}
-	if err = syscall.Kill(n, syscall.SIGUSR1); err != nil {
-		if os.WriteFile(live, old, 0600) != nil {
-			return errors.New("reload and restore failed, recreate lab")
-		}
-		return errors.New("reload signal failed, file restored")
-	}
-	return nil
-}
-
-func lab() error {
-	if err := os.Mkdir(dir, 0700); err != nil {
-		return err
-	}
-	if err := os.Mkdir(dir+"public", 0700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(dir+"public/signed-out", []byte("Session closed"), 0600); err != nil {
-		return err
-	}
-	for _, p := range providers {
-		if err := startIssuer(p); err != nil {
+		i := newInstaller()
+		id, err := i.current()
+		if err != nil {
 			return err
 		}
+		c, err := watch(i.live(), p)()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "generation", id)
+		for _, a := range c.Apps {
+			fmt.Fprintf(out, "%s %s%s -> %s\n", a.Name, a.origin(p.Providers[a.Provider]), a.root(), a.Upstream)
+		}
+		return nil
+	case "apply", "preview", "rollback":
+		p, err := runtimePolicy()
+		if err != nil {
+			return err
+		}
+		i := newInstaller()
+		if args[0] == "rollback" {
+			f, err := os.Open(filepath.Join(i.run, "previous", "catalog.json"))
+			if err != nil {
+				return errors.New("no previous generation")
+			}
+			defer f.Close()
+			in = f
+		}
+		c, err := readCatalog(in, p)
+		if err != nil {
+			return err
+		}
+		how := apply
+		if args[0] == "preview" {
+			how = preview
+		}
+		return i.install(c, p, how, out)
 	}
-	if err := apps(); err != nil {
-		return err
-	}
-	if err := install([]string{"reports,google"}, true, true); err != nil {
-		return err
-	}
-	return serveApache()
+	return errors.New(usage)
 }
-func serveApache() error {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	cmd := exec.CommandContext(ctx, "apache2", "-DFOREGROUND", "-f", dir+"live.conf")
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil && ctx.Err() == nil {
-		return errors.New("Apache failed, check port availability and tmpfs")
+
+func newInstaller() *installer {
+	return &installer{run: strings.TrimSuffix(dir, "/"), state: stateDir, web: apache{dir}, patience: 5 * time.Second}
+}
+
+// runtimePolicy is the validated copy that the running gateway wrote.
+func runtimePolicy() (*policy, error) {
+	b, err := os.Open(dir + "policy.json")
+	if err != nil {
+		return nil, errors.New("run this inside a running gateway")
 	}
-	return nil
+	defer b.Close()
+	var p policy
+	if err := decode(b, &p); err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(dir + "synthetic"); err == nil {
+		for _, pr := range p.Providers {
+			pr.synthetic = true
+		}
+	}
+	return &p, p.check()
+}
+
+func accounts(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	var f struct {
+		app, ref, subject, account, replace, by, reason string
+		share                                           bool
+		change                                          int
+	}
+	set := flag.NewFlagSet("accounts", flag.ContinueOnError)
+	set.SetOutput(io.Discard)
+	set.StringVar(&f.app, "app", "", "")
+	set.StringVar(&f.ref, "ref", "", "")
+	set.StringVar(&f.subject, "subject", "", "")
+	set.StringVar(&f.account, "account", "", "")
+	set.StringVar(&f.replace, "replace", "", "")
+	set.StringVar(&f.by, "by", "", "")
+	set.StringVar(&f.reason, "reason", "", "")
+	set.BoolVar(&f.share, "share", false, "")
+	set.IntVar(&f.change, "change", 0, "")
+	if err := set.Parse(args[1:]); err != nil || set.NArg() != 0 {
+		return errors.New(usage)
+	}
+	j := openJournal(stateDir)
+	switch args[0] {
+	case "list":
+		events, err := j.history()
+		if err != nil {
+			return err
+		}
+		// Print each identity once, at its latest change.
+		for _, e := range events {
+			if e.After != "" && j.lookup(e.Realm, identity{e.Issuer, e.Subject}) == e.After && lastFor(events, e) {
+				fmt.Fprintf(out, "%s\t%s\t%s %s\tchange %d\n", e.Realm, e.After, e.Issuer, e.Subject, e.Seq)
+			}
+		}
+		return nil
+	case "log":
+		events, err := j.history()
+		for _, e := range events {
+			fmt.Fprintf(out, "%d %s %s %s: %q -> %q for %s %s by %s: %s\n", e.Seq, e.Time.Format(time.RFC3339), e.Op, e.Realm, e.Before, e.After, e.Issuer, e.Subject, e.By, e.Reason)
+		}
+		return err
+	case "verify":
+		events, err := j.history()
+		if err != nil {
+			return err
+		}
+		head := "empty"
+		if len(events) > 0 {
+			head = events[len(events)-1].Hash
+		}
+		fmt.Fprintf(out, "%d changes, chain intact, head %s\n", len(events), head)
+		return nil
+	case "pending":
+		for _, r := range readWaiting(dir + "pending.json") {
+			fmt.Fprintf(out, "%s\t%s\t%s %s\t%s\n", r.Ref, r.App, r.ID.Issuer, r.ID.Subject, r.Time.Format(time.RFC3339))
+		}
+		return nil
+	case "revert":
+		if f.change < 1 {
+			return errors.New("name the change number from: gateway accounts log")
+		}
+		return report(out)(j.commit(change{Op: "revert", By: f.by, Reason: f.reason, Reverts: f.change, Share: f.share}))
+	case "link", "unlink":
+		p, err := runtimePolicy()
+		if err != nil {
+			return err
+		}
+		realm, id, err := target(p, f.app, f.ref, f.subject)
+		if err != nil {
+			return err
+		}
+		if f.account == "" {
+			return errors.New("name the --account")
+		}
+		c := change{Op: args[0], By: f.by, Reason: f.reason, Realm: realm, ID: id, Account: f.account, Expect: f.replace, Share: f.share}
+		if args[0] == "unlink" {
+			c.Account, c.Expect = "", f.account
+		}
+		return report(out)(j.commit(c))
+	}
+	return errors.New(usage)
+}
+
+func lastFor(events []event, e event) bool {
+	for _, later := range events[e.Seq:] {
+		if later.Realm == e.Realm && later.Issuer == e.Issuer && later.Subject == e.Subject {
+			return false
+		}
+	}
+	return true
+}
+
+func report(out io.Writer) func(event, error) error {
+	return func(e event, err error) error {
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "change %d: %s %s, %s -> %s\n", e.Seq, e.Realm, e.Subject, strconv.Quote(e.Before), strconv.Quote(e.After))
+		return nil
+	}
+}
+
+// target resolves the identity an operator names. A bare subject is combined with
+// the issuer of the app's provider, so it can't refer to another directory.
+func target(p *policy, name, ref, subject string) (string, identity, error) {
+	if name, err := os.ReadFile(dir + "iap"); err == nil {
+		// Behind IAP there is one app and one issuer.
+		if up, ok := p.Upstreams[string(name)]; ok && ref == "" && strings.Contains(subject, ":") {
+			return up.Accounts, identity{iapIssuer, subject}, nil
+		}
+		return "", identity{}, errors.New("--subject must be the complete assertion subject, such as accounts.google.com:123")
+	}
+	c, err := watch(filepath.Join(dir, "live"), p)()
+	if err != nil {
+		return "", identity{}, err
+	}
+	for _, a := range c.Apps {
+		if a.Name != name {
+			continue
+		}
+		pr := p.Providers[a.Provider]
+		realm := p.Upstreams[a.Upstream].Accounts
+		switch {
+		case (ref == "") == (subject == ""):
+			return "", identity{}, errors.New("name either --ref or --subject")
+		case ref != "":
+			for _, r := range readWaiting(dir + "pending.json") {
+				if r.Ref == ref && r.App == name && r.Realm == realm {
+					return realm, r.ID, nil
+				}
+			}
+			return "", identity{}, errors.New("no pending sign-in with that reference for this app")
+		case pr.Kind == "entra" && uuid.MatchString(subject):
+			return realm, identity{pr.issuer(), pr.Tenant + "/" + subject}, nil
+		case pr.Kind == "google" && opaqueID.MatchString(subject):
+			return realm, identity{pr.issuer(), subject}, nil
+		}
+		return "", identity{}, errors.New("--subject must be a Google sub or an Entra object ID, never an email address")
+	}
+	return "", identity{}, errors.New("no such app in the live catalog")
 }

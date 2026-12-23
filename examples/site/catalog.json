@@ -1,0 +1,26 @@
+{
+  "apps": [
+    {
+      "name": "reports",
+      "provider": "google",
+      "upstream": "reports",
+      "path": "/reports/",
+      "require": {
+        "domain": "studio.example"
+      }
+    },
+    {
+      "name": "wiki",
+      "provider": "entra",
+      "upstream": "wiki",
+      "host": "wiki.desk.studio.example",
+      "require": {
+        "tenant": "11111111-2222-4333-8444-555555555555",
+        "groups": [
+          "33333333-2222-4333-8444-555555555555"
+        ]
+      },
+      "unknown_users": "deny"
+    }
+  ]
+}

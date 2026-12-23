@@ -1,0 +1,44 @@
+{
+  "providers": {
+    "google": {
+      "kind": "google",
+      "public_url": "https://apps.studio.example",
+      "host_suffix": ".apps.studio.example",
+      "listen": 18080,
+      "client_id": "123-abc.apps.googleusercontent.com",
+      "domains": [
+        "studio.example"
+      ]
+    },
+    "entra": {
+      "kind": "entra",
+      "public_url": "https://desk.studio.example",
+      "host_suffix": ".desk.studio.example",
+      "listen": 18081,
+      "client_id": "99999999-2222-4333-8444-555555555555",
+      "tenant": "11111111-2222-4333-8444-555555555555"
+    }
+  },
+  "upstreams": {
+    "reports": {
+      "url": "http://10.20.0.15:8080",
+      "provider": "google",
+      "identity_header": "X-Remote-User",
+      "accounts": "reports"
+    },
+    "wiki": {
+      "url": "https://wiki.corp.studio.example",
+      "provider": "entra",
+      "identity_header": "X-WEBAUTH-USER",
+      "accounts": "wiki",
+      "groups": [
+        "33333333-2222-4333-8444-555555555555"
+      ]
+    }
+  },
+  "limits": {
+    "max_body_mb": 32,
+    "response_timeout_s": 30,
+    "max_stream_minutes": 60
+  }
+}

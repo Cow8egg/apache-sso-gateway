@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -20,20 +21,21 @@ var codec = base64.RawURLEncoding
 func encode(v any) string { b, _ := json.Marshal(v); return codec.EncodeToString(b) }
 
 type grant struct {
-	nonce, pkce, user string
-	until             time.Time
+	nonce, pkce, user, callback string
+	until                       time.Time
 }
 type issuer struct {
-	p      provider
+	p      *provider
 	secret string
+	active func() (*catalog, error)
 	mu     sync.Mutex
 	key    *rsa.PrivateKey
 	kid    string
 	codes  map[string]grant
 }
 
-func startIssuer(p provider) error {
-	i := &issuer{p: p, secret: rand.Text(), codes: map[string]grant{}}
+func startIssuer(p *provider, active func() (*catalog, error)) error {
+	i := &issuer{p: p, secret: rand.Text(), active: active, codes: map[string]grant{}}
 	if err := i.rotate(); err != nil {
 		return err
 	}
@@ -72,10 +74,23 @@ func (i *issuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 	}
 }
+
+// registered lists the exact callbacks a real provider would have on file:
+// one for the shared host and one per app with its own host.
+func (i *issuer) registered(uri string) bool {
+	if uri == i.p.PublicURL+callbackPath {
+		return true
+	}
+	c, err := i.active()
+	return err == nil && slices.ContainsFunc(c.Apps, func(a app) bool {
+		return a.Provider == i.p.name && a.Host != "" && uri == a.origin(i.p)+callbackPath
+	})
+}
+
 func (i *issuer) authorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	cb := i.p.base() + "/callback"
-	if q.Get("client_id") != "desk" || q.Get("redirect_uri") != cb || q.Get("response_type") != "code" || q.Get("state") == "" || q.Get("nonce") == "" || q.Get("code_challenge_method") != "S256" || len(q.Get("code_challenge")) != 43 {
+	cb := q.Get("redirect_uri")
+	if q.Get("client_id") != "desk" || !i.registered(cb) || q.Get("response_type") != "code" || q.Get("state") == "" || q.Get("nonce") == "" || q.Get("code_challenge_method") != "S256" || len(q.Get("code_challenge")) != 43 {
 		w.WriteHeader(400)
 		return
 	}
@@ -85,6 +100,7 @@ func (i *issuer) authorize(w http.ResponseWriter, r *http.Request) {
  <button name="user" value="member">Member</button>
  <button name="user" value="renamed">Member with new email</button>
  <button name="user" value="unmapped">Unmapped colleague</button>
+ <button name="user" value="nogroup">Colleague outside the group</button>
  <button name="user" value="guest">Other organization</button>
  <button name="user" value="rotate">Rotate key and sign in</button>
  <button name="user" value="outage">Provider unavailable</button></form>`, i.p.name)
@@ -100,7 +116,7 @@ func (i *issuer) authorize(w http.ResponseWriter, r *http.Request) {
 	case "outage":
 		http.Error(w, "Synthetic outage", 503)
 		return
-	case "member", "renamed", "guest", "unmapped":
+	case "member", "renamed", "guest", "unmapped", "nogroup":
 	default:
 		w.WriteHeader(400)
 		return
@@ -116,13 +132,13 @@ func (i *issuer) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := rand.Text()
-	i.codes[code] = grant{q.Get("nonce"), q.Get("code_challenge"), user, now.Add(time.Minute)}
+	i.codes[code] = grant{q.Get("nonce"), q.Get("code_challenge"), user, cb, now.Add(time.Minute)}
 	http.Redirect(w, r, cb+"?"+url.Values{"code": {code}, "state": {q.Get("state")}}.Encode(), 303)
 }
 
 func (i *issuer) token(w http.ResponseWriter, r *http.Request) {
 	u, p, _ := r.BasicAuth()
-	if r.Method != "POST" || u != "desk" || p != i.secret || r.PostForm.Get("redirect_uri") != i.p.base()+"/callback" || r.PostForm.Get("grant_type") != "authorization_code" {
+	if r.Method != "POST" || u != "desk" || p != i.secret || r.PostForm.Get("grant_type") != "authorization_code" {
 		w.WriteHeader(401)
 		return
 	}
@@ -130,31 +146,35 @@ func (i *issuer) token(w http.ResponseWriter, r *http.Request) {
 	g, ok := i.codes[code]
 	delete(i.codes, code)
 	proof := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
-	if !ok || time.Now().After(g.until) || codec.EncodeToString(proof[:]) != g.pkce {
+	if !ok || time.Now().After(g.until) || codec.EncodeToString(proof[:]) != g.pkce || r.PostForm.Get("redirect_uri") != g.callback {
 		w.WriteHeader(400)
 		return
 	}
 	now := time.Now().Unix()
-	claims := map[string]any{"iss": i.p.base(), "sub": "g17", "nonce": g.nonce, "iat": now, "exp": now + 300, "aud": "desk", "email": "alex@studio.example"}
+	claims := map[string]any{"iss": i.p.issuer(), "sub": "g17", "nonce": g.nonce, "iat": now, "exp": now + 300, "aud": "desk", "email": "alex@studio.example"}
 	if g.user == "renamed" {
 		claims["email"] = "alex-new@studio.example"
 	}
-	if i.p.name == "google" {
+	if i.p.Kind == "google" {
 		claims["hd"] = "studio.example"
 		if g.user == "guest" {
 			claims["hd"] = "outside.example"
 		}
 	} else {
 		claims["sub"] = "e92"
-		claims["oid"] = "object-8"
-		claims["tid"] = "tenant-a"
+		claims["oid"] = labObject
+		claims["tid"] = labTenant
+		claims["groups"] = []string{"dddddddd-0000-4000-8000-00000000000d", labGroup}
 		if g.user == "guest" {
-			claims["tid"] = "tenant-b"
+			claims["tid"] = otherTenant
+		}
+		if g.user == "nogroup" {
+			claims["groups"] = []string{"dddddddd-0000-4000-8000-00000000000d"}
 		}
 	}
 	if g.user == "unmapped" {
 		claims["sub"] = "other"
-		claims["oid"] = "other"
+		claims["oid"] = "00000000-0000-4000-8000-000000000404"
 	}
 	input := encode(map[string]string{"alg": "RS256", "kid": i.kid, "typ": "JWT"}) + "." + encode(claims)
 	hash := sha256.Sum256([]byte(input))

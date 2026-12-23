@@ -52,9 +52,10 @@ func (k *keyCache) load(ctx context.Context) map[string]string {
 	return keys
 }
 
-func verify(assertion, aud, subject string, keys map[string]string) bool {
-	if len(assertion) > 16384 || subject == "" || aud == "" {
-		return false
+// verify returns the stable subject of a valid assertion, or an empty string.
+func verify(assertion, aud string, keys map[string]string) string {
+	if len(assertion) > 16384 || aud == "" {
+		return ""
 	}
 	c := &jwt.RegisteredClaims{}
 	token, err := jwt.ParseWithClaims(assertion, c, func(t *jwt.Token) (any, error) {
@@ -63,33 +64,58 @@ func verify(assertion, aud, subject string, keys map[string]string) bool {
 			return nil, errors.New("missing key ID")
 		}
 		return jwt.ParseECPublicKeyFromPEM([]byte(keys[id]))
-	}, jwt.WithValidMethods([]string{"ES256"}), jwt.WithIssuer(iapIssuer), jwt.WithAudience(aud), jwt.WithSubject(subject), jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(30*time.Second))
-	return err == nil && token.Valid && len(c.Audience) == 1 && c.IssuedAt != nil && c.ExpiresAt.After(c.IssuedAt.Time) && c.ExpiresAt.Sub(c.IssuedAt.Time) <= 11*time.Minute
+	}, jwt.WithValidMethods([]string{"ES256"}), jwt.WithIssuer(iapIssuer), jwt.WithAudience(aud), jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(30*time.Second))
+	if err == nil && token.Valid && subject.MatchString(c.Subject) && len(c.Audience) == 1 && c.IssuedAt != nil && c.ExpiresAt.After(c.IssuedAt.Time) && c.ExpiresAt.Sub(c.IssuedAt.Time) <= 11*time.Minute {
+		return c.Subject
+	}
+	return ""
 }
 
-func iapBoundary(aud, subject string, keys *keyCache, client *http.Client) http.HandlerFunc {
+// iapBoundary accepts identity only from a verified assertion. Plain identity
+// headers never reach the app, and unknown subjects are always refused.
+func iapBoundary(g *gate, a app, aud, origin string, keys *keyCache) http.HandlerFunc {
+	a.UnknownUsers = "deny"
 	return func(w http.ResponseWriter, r *http.Request) {
-		a := r.Header.Values("X-Goog-IAP-JWT-Assertion")
-		if len(a) != 1 || !verify(a[0], aud, subject, keys.load(r.Context())) {
-			w.WriteHeader(403)
+		assertion, ok := single(r.Header, "X-Goog-IAP-JWT-Assertion")
+		sub := ""
+		if ok {
+			sub = verify(assertion, aud, keys.load(r.Context()))
+		}
+		if sub == "" {
+			refuse(w, 403, "Forbidden")
 			return
 		}
-		relay(client, w, r, "local-17")
+		g.forward(w, r, a, identity{iapIssuer, sub}, origin, func() bool { return true })
 	}
 }
 
 func iapServer() error {
-	aud, subject := os.Getenv("IAP_AUDIENCE"), os.Getenv("IAP_SUBJECT")
-	if !strings.HasPrefix(aud, "/projects/") || subject == "" {
-		return errors.New("set IAP_AUDIENCE and IAP_SUBJECT")
+	aud, name, host := os.Getenv("IAP_AUDIENCE"), os.Getenv("IAP_UPSTREAM"), os.Getenv("PUBLIC_HOST")
+	if !strings.HasPrefix(aud, "/projects/") || !domain.MatchString(host) {
+		return errors.New("set IAP_AUDIENCE, IAP_UPSTREAM and PUBLIC_HOST")
+	}
+	p, err := readPolicy(configDir + "policy.json")
+	if err != nil {
+		return err
+	}
+	if _, ok := p.Upstreams[name]; !ok {
+		return errors.New("IAP_UPSTREAM is not in the policy")
 	}
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return err
 	}
-	if err := socket("reports.origin", legacy("reports")); err != nil {
+	b, err := json.Marshal(p)
+	if err == nil {
+		err = errors.Join(os.WriteFile(dir+"policy.json", b, 0600), os.WriteFile(dir+"iap", []byte(name), 0600))
+	}
+	if err != nil {
 		return err
 	}
-	srv := server(iapBoundary(aud, subject, &keyCache{}, originClient("reports")))
+	g := newGate(p, newInstaller())
+	if _, err := g.links.history(); err != nil {
+		return err
+	}
+	srv := server(iapBoundary(g, app{Name: name, Upstream: name}, aud, "https://"+host, &keyCache{}))
 	srv.Addr = ":8080"
 	return srv.ListenAndServe()
 }

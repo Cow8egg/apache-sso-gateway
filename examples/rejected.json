@@ -1,0 +1,22 @@
+{
+  "apps": [
+    {
+      "name": "reports",
+      "provider": "google",
+      "upstream": "reports",
+      "path": "/reports/",
+      "require": {
+        "domain": "studio.example"
+      }
+    },
+    {
+      "name": "orders",
+      "provider": "entra",
+      "upstream": "http://169.254.169.254",
+      "path": "/orders/",
+      "require": {
+        "tenant": "aaaaaaaa-0000-4000-8000-00000000000a"
+      }
+    }
+  ]
+}
