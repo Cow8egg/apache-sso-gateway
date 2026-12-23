@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -303,7 +305,7 @@ func openSocket(t *testing.T, base, origin string) (*bufio.Reader, net.Conn, int
 	}
 	t.Cleanup(func() { conn.Close() })
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	h := http.Header{"Upgrade": {"websocket"}, "Connection": {"Upgrade"}, "Sec-Websocket-Key": {"dGhlIHNhbXBsZSBub25jZQ=="}, "X-User": {"impostor"}}
+	h := http.Header{"Upgrade": {"websocket"}, "Connection": {"Upgrade"}, "Sec-Websocket-Key": {base64.StdEncoding.EncodeToString([]byte(rand.Text()[:16]))}, "X-User": {"impostor"}}
 	if origin != "" {
 		h.Set("Origin", origin)
 	}

@@ -18,7 +18,6 @@ bash demo.sh docker
 suite=$(mktemp -d)
 trap 'rm -rf -- "$suite"' EXIT
 CGO_ENABLED=0 GOOS=linux GOARCH=$(docker image inspect --format '{{.Architecture}}' apache-sso-gateway:local) go test -c -o "$suite/gateway.test" .
-chmod 755 "$suite"
-docker run --rm --network none --read-only --cap-drop=ALL --tmpfs /tmp:mode=1777,size=64m \
-  -v "$suite:/suite:ro" -v "$PWD/examples:/work/examples:ro" -w /work -e REAL_APACHE=apache2 --entrypoint /suite/gateway.test \
-  apache-sso-gateway:local -test.v -test.run '^(TestValidCatalogs|TestCatalog|TestInjection|TestProfiles)$'
+docker run --rm -i --network none --read-only --cap-drop=ALL --tmpfs /tmp:mode=1777,size=64m,exec \
+  -v "$PWD/examples:/work/examples:ro" -w /work -e REAL_APACHE=apache2 --entrypoint sh apache-sso-gateway:local \
+  -c 'cat > /tmp/suite && chmod 700 /tmp/suite && exec /tmp/suite -test.v -test.run "^(TestValidCatalogs|TestCatalog|TestInjection|TestProfiles)$"' < "$suite/gateway.test"

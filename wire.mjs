@@ -3,6 +3,7 @@
 import {connect} from "node:net";
 import {execFileSync} from "node:child_process";
 import {readFileSync} from "node:fs";
+import {randomBytes} from "node:crypto";
 import assert from "node:assert/strict";
 
 const port = Number(process.env.LAB_PORT || 18080);
@@ -129,7 +130,7 @@ assert.ok(answer.includes("data: 1") && !answer.includes("data: 3"), "stream was
 console.log("First streamed event after", Date.now() - start, "ms, before the response ended");
 
 const upgrade = origin => raw(google, ["GET /reports/socket HTTP/1.1", "Host: " + google.host, "Cookie: " + fresh, "Upgrade: websocket", "Connection: Upgrade",
-  "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "Origin: " + origin, "", ""].join("\r\n"), "account=");
+  "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: " + randomBytes(16).toString("base64"), "Origin: " + origin, "", ""].join("\r\n"), "account=");
 assert.equal(status(await upgrade("http://evil.example")), 403);
 answer = await upgrade("http://" + google.host);
 assert.ok(status(answer) === 101 && answer.includes("account=local-17"));
