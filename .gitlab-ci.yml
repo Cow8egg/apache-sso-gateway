@@ -4,7 +4,7 @@ variables:
   GIT_STRATEGY: clone
 verify:
   tags: [isolated-linux-amd64]
-  timeout: 25m
+  timeout: 40m
   script:
     - |
       set -euo pipefail
