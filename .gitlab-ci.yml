@@ -1,0 +1,19 @@
+# Use a fresh Linux VM per job with the toolchain documented in README.md.
+variables:
+  GIT_DEPTH: "0"
+  GIT_STRATEGY: clone
+verify:
+  tags: [isolated-linux-amd64]
+  timeout: 25m
+  script:
+    - |
+      set -euo pipefail
+      finish() {
+        result=$?
+        trap - EXIT
+        bash ci/guard.sh || result=1
+        exit "$result"
+      }
+      trap finish EXIT
+      bash ci/audit.sh
+      bash check.sh

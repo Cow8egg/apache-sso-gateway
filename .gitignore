@@ -1,0 +1,9 @@
+/apache-sso-gateway
+/coverage.out
+.env
+.env.*
+*.pem
+*.key
+/client-secret
+*.log
+/*.prof
