@@ -1,7 +1,19 @@
 apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gateway-state
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 64Mi
+---
+apiVersion: v1
 kind: Pod
 metadata:
   name: gateway
+  labels:
+    app: gateway
 spec:
   automountServiceAccountToken: false
   enableServiceLinks: false
@@ -32,15 +44,122 @@ spec:
       resources:
         requests:
           cpu: 100m
-          memory: 96Mi
+          memory: 192Mi
         limits:
           cpu: "1"
-          memory: 256Mi
+          memory: 512Mi
       volumeMounts:
         - name: runtime
           mountPath: /tmp
+        - name: state
+          mountPath: /var/lib/gateway
   volumes:
     - name: runtime
       emptyDir:
         medium: Memory
-        sizeLimit: 16Mi
+        sizeLimit: 64Mi
+    - name: state
+      persistentVolumeClaim:
+        claimName: gateway-state
+---
+# Gitea trusts X-WEBAUTH-USER from anyone who can connect, so only the gateway may.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gitea-from-gateway-only
+spec:
+  podSelector:
+    matchLabels:
+      app: gitea
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - port: 3000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitea
+spec:
+  selector:
+    app: gitea
+  ports:
+    - port: 3000
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gitea
+  labels:
+    app: gitea
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+  containers:
+    - name: gitea
+      image: gitea/gitea:28.5.0-rootless@sha256:90653821ae0010ec43d8cc186521dc4a967f24c48b28cece3200468e5409da06
+      env:
+        - {name: GITEA__security__INSTALL_LOCK, value: "true"}
+        - {name: GITEA__security__REVERSE_PROXY_TRUSTED_PROXIES, value: "*"}
+        - {name: GITEA__database__DB_TYPE, value: sqlite3}
+        - {name: GITEA__service__ENABLE_REVERSE_PROXY_AUTHENTICATION, value: "true"}
+        - {name: GITEA__service__ENABLE_REVERSE_PROXY_AUTO_REGISTRATION, value: "true"}
+        - {name: GITEA__server__ROOT_URL, value: "http://gitea.entra.localhost:18081/"}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      readinessProbe:
+        exec:
+          command: [wget, -q, -O, /dev/null, "http://127.0.0.1:3000/api/healthz"]
+        periodSeconds: 2
+      resources:
+        requests: {cpu: 100m, memory: 192Mi}
+        limits: {cpu: "1", memory: 512Mi}
+      volumeMounts:
+        - {name: scratch, mountPath: /tmp, subPath: tmp}
+        - {name: scratch, mountPath: /var/lib/gitea, subPath: data}
+        - {name: scratch, mountPath: /etc/gitea, subPath: conf}
+  volumes:
+    - name: scratch
+      emptyDir: {}
+---
+# Same image without the gateway label, used to test the network policy.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: outsider
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  terminationGracePeriodSeconds: 0
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+  containers:
+    - name: outsider
+      image: gitea/gitea:28.5.0-rootless@sha256:90653821ae0010ec43d8cc186521dc4a967f24c48b28cece3200468e5409da06
+      command: [sleep, "3600"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests: {cpu: 10m, memory: 16Mi}
+        limits: {cpu: 100m, memory: 64Mi}
