@@ -18,7 +18,16 @@ if [[ -n ${CI:-} || ! -x $(command -v gitleaks || true) ]]; then
   export PATH="$scratch:$PATH"
 fi
 unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
-printf '[extend]\nuseDefault = true\n' > "$scratch/rules.toml"
+# One exact public value is excepted: the sample handshake key printed in RFC 6455,
+# section 1.3. It is not a credential, and an early commit contains it.
+cat > "$scratch/rules.toml" <<'RULES'
+[extend]
+useDefault = true
+[[allowlists]]
+description = "RFC 6455 sample Sec-WebSocket-Key"
+regexTarget = "secret"
+regexes = ['^dGhlIHNhbXBsZSBub25jZQ==$']
+RULES
 flags=(--config "$scratch/rules.toml" --gitleaks-ignore-path "$scratch" --ignore-gitleaks-allow --redact --no-banner --max-archive-depth 1 --timeout 240)
 gitleaks version
 gitleaks git "${flags[@]}" --log-opts="--all --full-history" .
