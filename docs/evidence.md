@@ -1,61 +1,78 @@
-# What the drill measured
+# Measurements and test record
 
-Local observations from 23 December 2026 on an ARM64 Mac with a Linux Docker VM, Ubuntu 26.04, Apache 2.4.66, mod_auth_openidc 2.4.18.1, Chrome 159, Node 24 and Go 1.27.5. The Kubernetes run used kind 0.33 and Kubernetes 1.37. The same [browser test](../browser.mjs) ran against each environment.
+Local runs from 23 December 2026 on an ARM64 Mac with a Linux Docker VM that other workloads shared: Ubuntu 26.04, Apache 2.4.66, mod_auth_openidc 2.4.18.1, Gitea 28.5.0, Chrome 159, Node 26, Go 1.27.5, kind 0.33 with Kubernetes 1.37. CI repeats both runs on Linux amd64.
 
-| Run | Preview through first login challenge | Script through cleanup |
+| | Docker | kind |
 | --- | ---: | ---: |
-| Docker with a package layer rebuild | 177 ms | 49 s |
-| Docker with warm image layers | 231 ms | 18 s |
-| kind with a shared build lock wait | 356 ms | 85 s |
+| Gitea onboarding, median of 5 | 206 ms | 681 ms |
+| Gitea onboarding, range | 197-232 ms | 528-806 ms |
+| POSTs during four reloads, failed | 880, 0 | 8, 0 |
+| First event of a 1.2 s stream | 4 ms | 6 ms |
+| Whole script including cleanup | 41 s | 142 s |
 
-These are single observations. Each run takes one command after prerequisites. The full script timer includes setup, browser checks, a 12-second inactivity wait and cleanup. The inner timer includes CLI startup, a read-only preview, a baseline request, apply, reload polling and clock reads. Docker had cached base layers. The kind run started while the Docker build was active. These measurements do not estimate directory latency or predict production performance.
+Onboarding is timed from the start of `gateway preview` to the first HTTP 302 login challenge for the new host. It includes both commands, `apache2 -t` twice, the graceful reload and its confirmation. It excludes writing the catalog entry, the operator's one-time policy entry for Gitea, registering a callback with a real provider and the interactive login. Timing depends on load: earlier Docker runs on the same busy machine had medians from 285 to 991 ms. In kind, every command passes through `kubectl exec` and every request through a port-forward, which also explains the low request count.
 
-## The change
+## What each part shows
 
-Before onboarding, anonymous navigation to Orders returned 403. Preview left it at 403. Applying the same catalog changed it to an HTTP 302 login challenge. This is the complete added block from the preview.
-
-```diff
-+<Location /orders/>
-+ AuthType openid-connect
-+ Require claim tid:tenant-a
-+ AuthzSendForbiddenOnFailure On
-+ RequestHeader set X-Gateway-Subject "expr=%{REMOTE_USER}"
-+ RequestHeader unset Cookie
-+ RequestHeader unset Authorization
-+ ProxyPass unix:/tmp/sso/orders.sock|http://orders.internal/
-+</Location>
-```
-
-The drill submitted a disallowed upstream. It then withheld one required include before a second apply. Both operations failed. After the include was restored, the live file checksum matched the original. No manual intervention or rollback was needed for either rejection. A socket check and anonymous probes for both origin names on both ports confirmed that neither app had an exposed origin route.
-
-## Sanitized failure and recovery trace
-
-The following lines combine CLI output, an HTTP callback check and Chrome status and page assertions. Only synthetic account labels are retained. The test deliberately sent forged identity headers on browser requests.
+**Change control** ([demo.sh](../demo.sh)). Before onboarding, Gitea's host answers 403, and preview leaves it there. Four failures then leave the live file's checksum unchanged:
 
 ```text
-catalog rejected: use each approved app and provider pair at most once
+catalog rejected: orders: upstream must be a name the operator allowed: [gitea orders reports]
 apache2 -t failed, active configuration retained
-Rejected catalog left live file unchanged, origins use private sockets
-Foreign callback rejected 400
-Google member 200 reports | account=local-17
-Logout returned to login
+reload not confirmed within 5s. Previous configuration restored and serving
+Rejected catalog, failed check, ignored reload and killed Apache all kept the same live file. Rollback works both ways
+```
+
+The first is a metadata address as upstream. For the second, a required include is missing. For the third, the Apache parent is stopped with SIGSTOP, so the check passes but the reload never happens. For the fourth, it is killed with SIGKILL and the supervisor restarts it.
+
+**Raw HTTP** ([wire.mjs](../wire.mjs)) sends what a browser cannot, with a valid session:
+
+```text
+20 forged header lines: app saw account=local-17 and only its own cookie
+Connection header cannot remove or replace a verified claim
+6 request smuggling attempts never reached the app
+Path tricks and unknown Host refused
+A session replayed at another provider or a stricter app is refused
+PUT 1.5 MiB intact, over 2 MiB refused, silent app 504
+First streamed event after 4 ms, before the response ended
+WebSocket works from the app's own origin, 403 from another
+4 reloads under load: 880 POSTs meanwhile, 0 failed, session kept
+```
+
+The test app joins colliding header names the way CGI does, so one leaked variant would change the account it prints.
+
+**Chrome** ([browser.mjs](../browser.mjs)) sends forged identity headers on every request:
+
+```text
 Google renamed 200 account=local-17
 Google guest 403 Forbidden
 Entra guest 403 Forbidden
 Entra unmapped 403 No account mapping
 Entra member 200 orders | account=local-92
+Silent merge into local-17 refused
 Explicit migration 92 -> 17 -> 92
+Form POST, redirect and app cookie work under /reports/
+WebSocket account=local-17,ping
+Gitea nogroup 403 Forbidden
+Gitea member 403 No account mapping
+Gitea: repository and issue created by POST as alex
 Google outage 503 Synthetic outage
 Google rotate 200 account=local-17
 Expired session returned to login
 ```
 
-The Entra guest keeps the approved object ID and changes only the tenant. The unmapped colleague belongs to the right tenant and presents a forged header naming the approved object. Both attempts fail. The outage is one authorization request returning 503. A new login then succeeds with a changed signing key ID. The drill does not measure a prolonged outage, a revoked session or a distributed key rollover.
+The synthetic Google and Entra users share the email `alex@studio.example` and stay separate until an operator confirms the link. "Renamed" changes the email and keeps the subject. The guests keep an approved ID and change only the Workspace domain or tenant. The outage is one failed authorization request, not a long one. The key rotation is a new signing key between two logins.
 
-A concurrency test initially hit a race during Docker image export. After serializing image builds, two simultaneous Ubuntu-based Docker drills on different loopback pairs both exited 0 in 18 and 23 seconds. The kind cluster was deleted and no named lab containers remained. A separate interactive run verified CLI help, preview, apply, rejection, link, unlink, route rollback and Ctrl+C cleanup. Docker image layers remained cached.
+**Restart.** The container, or the pod in kind, is deleted and recreated. The Gitea route, all account links and the journal's head hash are the same afterwards. In kind, a pod without the gateway label cannot reach Gitea.
 
-## Independent checks
+**Go tests.** The race detector is on. 1,904 hostile values were rejected, `apache2 -t` accepted 40 of 40 random valid catalogs, and 20 seconds of fuzzing each ran 57,489 catalog and 1,328,894 header inputs without a finding. Four processes and eight goroutines racing for 50 links produced exactly 50 journal entries.
 
-- The [Go tests](../main_test.go) passed with the race detector. The IAP handler accepted the valid and bounded-skew assertions and rejected eleven negative cases, including email-only access and an invalid signature. Exactly two requests reached the test transport.
-- [Seven isolated mutations](../ci/mutations.sh) each failed the expected test. They loosened the catalog, changed the required Workspace domain, changed the tenant, permitted code reuse, removed audience validation, extended assertion validity and copied inbound headers. The unchanged suite then passed.
-- Both opt-in profiles passed `apache2 -t` with networking disabled. Two offline challenge contracts passed. Direct Google sign-in, upstream Entra federation and a managed IAP deployment have **not** been exercised. See [the provider checks](providers.md).
+**Mutations** ([ci/mutations.sh](../ci/mutations.sh)). 30 of 30 were caught by the named test. While writing them, one escaped: no test covered an app that used another provider's upstream. That test now exists.
+
+## Not shown
+
+- Sign-in with a real Google Workspace or Entra tenant, federation, or a managed IAP deployment. The offline checks cover Apache syntax, the shape of the login challenge and signed assertions. See [the provider checks](providers.md).
+- Throughput, many simultaneous users or long-running WebSockets.
+- More than one gateway replica.
+
+The picture in the README combines two Chrome captures and the command output of one such run, typeset for legibility.

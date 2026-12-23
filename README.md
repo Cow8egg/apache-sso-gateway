@@ -1,68 +1,50 @@
 # Apache SSO Gateway
 
-Teams can put legacy websites behind Google or Microsoft sign-in without rewriting each app. The gateway checks who gets in and prevents two people with the same email from being silently treated as one account.
+Put old web apps behind Google Workspace or Microsoft Entra sign-in without changing the apps. The gateway makes sure that nobody ends up in somebody else's account just because two email addresses match.
 
-In a Chrome drill, two synthetic identities shared `alex@studio.example`. The accounts stayed separate until an operator linked them. Reversing the link restored the original account on the next request.
+![An Entra user is refused at first, an operator links the verified identity, then unmodified Gitea shows the user's repository and a newly created issue](docs/onboarding.png)
 
-| Browser action | Reports · Google | Orders · Entra |
-| --- | --- | --- |
-| Sign in with the same email | 200 · local-17 | 200 · local-92 |
-| Change email, keep subject | 200 · local-17 | — |
-| Change domain or tenant, keep ID | 403 | 403 |
-| Approve migration, then roll back | local-17 | local-17 → local-92 |
+These captures come from the automated Chrome test. Gitea is the stock container image. It joined through one catalog entry, and went from preview to a working login challenge in **206 ms** (median of five, [measurements](docs/evidence.md)). Four configuration reloads under constant POST traffic lost **0 of 880 requests** and kept the user signed in.
 
-## Run the drill
+> **Not tested:** sign-in with a real Google or Entra tenant. The lab uses its own signed tokens. The live configuration is checked offline, and [these steps](docs/providers.md) remain for your tenant.
 
-Use Bash, curl, Docker with Linux containers, Node.js 22+ and Chrome on macOS or Linux. Set `CHROME` to an executable path if it isn't in the normal macOS location or on PATH as `google-chrome`. The first image build downloads Ubuntu packages and the pinned Go toolchain and dependency. The identity drill runs locally with disposable keys and no cloud credentials.
+## Try it with your own app
+
+You need Docker, Bash, curl and Node.js 22+. Your app has to read the user name from a request header.
 
 ```sh
-bash demo.sh
+bash demo.sh try http://localhost:3000 X-Remote-User
 ```
 
-Look for this sequence. The first two failures are intentional. The script compares the active configuration before and after the failures, then checks the apps in a fresh Chrome profile.
+Open the printed address and choose *Member*. The first visit is refused with a reference. Run the printed command to link it to an account your app knows, then reload.
 
-```text
-catalog rejected: use each approved app and provider pair at most once
-apache2 -t failed, active configuration retained
-Rejected catalog left live file unchanged, origins use private sockets
-...
-Explicit migration 92 -> 17 -> 92
-Google outage 503 Synthetic outage
-Google rotate 200 account=local-17
-Expired session returned to login
+To see everything with Gitea and Chrome, run `bash demo.sh`. To check your own live configuration offline, edit a copy of [examples/site](examples/site) and run `gateway check` as shown in the [provider guide](docs/providers.md).
+
+## What a team writes
+
+```json
+{"name": "gitea", "provider": "entra", "upstream": "gitea",
+ "host": "gitea.entra.localhost",
+ "require": {"tenant": "aaaaaaaa-0000-4000-8000-00000000000a",
+             "groups": ["cccccccc-0000-4000-8000-00000000000c"]}}
 ```
 
-In one [measured run](docs/evidence.md), onboarding took **177 ms** from preview to the first login challenge. This excludes build time and interactive sign-in. Both issuer endpoints were local.
+`upstream` is a name from a list the operator owns, so a catalog cannot point at a metadata service or an admin port. No field accepts Apache directives, and a team can only narrow access.
 
-## How onboarding works
+## What happens then
 
-```text
-catalog → Go validation → Apache syntax check → diff → atomic replace + graceful reload
-                                                           │
-Chrome ↔ Apache + mod_auth_openidc ↔ issuer                  │
-                │ verified subject and app-specific policy ←┘
-                └→ private socket → account mapping → private socket → legacy app
-```
+1. **Change.** The gateway renders the Apache configuration, runs `apache2 -t`, shows the diff, switches atomically and waits until new connections see it. If the reload fails, the old configuration comes back.
+2. **Sign-in.** Apache with mod_auth_openidc handles the login. A second process checks issuer, tenant and groups again.
+3. **Account.** Issuer and stable subject ID select the local account, never the email. Linking two identities to one account needs an explicit confirmation. Every change is logged and can be reverted.
+4. **Request.** Forms, uploads, streams and WebSocket pass through. Forged identity headers do not, including `X_User` and duplicate variants.
 
-The [initial catalog](examples/start.csv) allows Reports. Adding one line, `orders,entra`, produces [the two-service catalog](examples/team.csv). Each pair selects a fixed upstream and a required claim. A team cannot paste proxy directives or choose a weaker policy. The operator owns the catalog deployment and migration controls.
+[Design](docs/design.md) explains the reasoning. `bash ci/mutations.sh` breaks 30 of these guarantees one at a time and expects a test to notice each.
 
-Google access requires the signed Workspace domain and uses `sub`. Entra access requires the configured tenant and uses `oid`. Matching email addresses would conflate unrelated identities and break renames. Each origin receives a fresh request with one derived identity header. The example apps only implement a read-only landing page.
+## Limits
 
-## Other entry points
+- One replica. Sessions end when the container restarts. Routes and account links survive.
+- Your app must be reachable only through the gateway.
+- Group rules work with Entra only, because Google ID tokens contain no groups.
+- Apps on a shared host are not isolated from each other in the browser. Give them their own host.
 
-| Command | Purpose |
-| --- | --- |
-| `bash demo.sh serve` | Keep a synthetic lab open. Follow the printed URL and [operator steps](docs/operations.md). Stop with Ctrl+C. |
-| `bash demo.sh kind` | Repeat the drill on a disposable Kubernetes cluster. Requires kind and kubectl. |
-| `bash check.sh` | Run both CI systems' local checks, including Chrome. Also requires Go 1.27.5, a C compiler and Git. |
-| `bash ci/mutations.sh` | Break seven guarantees in temporary copies and require the expected tests to fail. |
-
-[Google, Entra and IAP profiles](docs/providers.md) are separate, opt-in paths. The local tests cover Apache syntax, provider-shaped contracts and signed assertions. Live sign-in and cloud routing need independent verification.
-
-## Troubleshooting and cleanup
-
-- **Port busy** — Set `LAB_PORT` to the first of two free adjacent ports, for example 28080. Automated runs choose a random pair. Interactive mode defaults to 18080 and 18081.
-- **Chrome timeout** — Check the executable and run as a regular account with browser sandbox support. A headless profile needs a writable temporary directory.
-- **Build or readiness failure** — Check the Docker context, available disk and [package pin instructions](docs/operations.md). The script exits nonzero and removes its container or kind cluster, temporary kubeconfig and browser profile. The built image and build cache remain available for reuse.
-
-The synthetic account chooser is deliberately unauthenticated. Keep this lab on a trusted, single-operator machine. It cannot establish the security of a live directory, ingress or production migration process.
+[Operations](docs/operations.md) covers commands, backups and recovery.
